@@ -151,3 +151,42 @@ def test_single_file_publish_link_crash_recovery(rig):
     guard.run_one(t)
     assert guard.store.get(H)['state']=='released'
     assert target.stat().st_nlink==1 and not staged.exists()
+
+
+def test_partial_selection_publishes_only_complete_wanted_files(rig):
+    guard, calls = rig
+    t = torrent()
+    t['files'].append({'name': 'Film/season2.mp4', 'length': 20})
+    t['fileStats'] = [{'wanted': True}, {'wanted': False}]
+    src = Path(guard.cfg['incoming']) / 'complete/movies/Film'
+    (src / 'season2.mp4.part').write_bytes(b'fragment')
+    guard.run_one(t)
+    assert guard.store.get(H)['state'] == 'released'
+    target = Path(guard.cfg['approved']) / 'movies/Film'
+    assert sorted(p.name for p in target.iterdir()) == ['movie.mp4']
+    assert (Path(guard.cfg['stage']) / H / '.unselected/Film/season2.mp4.part').read_bytes() == b'fragment'
+
+
+def test_partial_selection_missing_wanted_file_is_held(rig):
+    guard, _ = rig
+    t = torrent(); t['files'].append({'name': 'Film/missing.mp4', 'length': 5})
+    t['fileStats'] = [{'wanted': True}, {'wanted': True}]
+    guard.run_one(t)
+    assert guard.store.get(H)['state'] == 'held'
+
+
+def test_unselected_file_cannot_hide_unknown_payload(rig):
+    guard, _ = rig
+    t = torrent(); t['files'].append({'name': 'Film/season2.mp4', 'length': 20})
+    t['fileStats'] = [{'wanted': True}, {'wanted': False}]
+    (Path(guard.cfg['incoming']) / 'complete/movies/Film/unlisted.mp4').write_bytes(b'bad')
+    guard.run_one(t)
+    assert guard.store.get(H)['state'] == 'held'
+
+
+@pytest.mark.parametrize('stats', [[], [{'wanted': 1}], [{'wanted': False}]])
+def test_invalid_or_empty_selection_held(rig, stats):
+    guard, _ = rig
+    t = torrent(); t['fileStats'] = stats
+    guard.run_one(t)
+    assert guard.store.get(H)['state'] == 'held'

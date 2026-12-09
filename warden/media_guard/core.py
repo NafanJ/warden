@@ -61,6 +61,53 @@ def metadata(t):
     return root
 
 
+def selected_files(torrent):
+    """Transmission percentDone covers wanted files, not necessarily the full pack."""
+    files = torrent['files']
+    stats = torrent.get('fileStats')
+    if stats is None:  # older callers explicitly supply a complete manifest
+        return files
+    if len(stats) != len(files) or any(type(s.get('wanted')) is not bool for s in stats):
+        raise Hold('invalid file selection metadata')
+    selected = [f for f, s in zip(files, stats) if s['wanted']]
+    if not any(PurePosixPath(f['name']).suffix.lower() in VIDEO for f in selected):
+        raise Hold('no selected video')
+    return selected
+
+
+def isolate_unselected(payload, torrent):
+    """Keep unwanted piece-boundary fragments private; never publish or parse them."""
+    selected = {f['name'] for f in selected_files(torrent)}
+    unwanted = {f['name']: f['length'] for f in torrent['files'] if f['name'] not in selected}
+    if not unwanted:
+        return
+    pending = [payload]
+    moves = []
+    while pending:
+        p = pending.pop()
+        st = p.lstat()
+        if stat.S_ISDIR(st.st_mode):
+            pending.extend(p.iterdir())
+        elif stat.S_ISREG(st.st_mode) and st.st_nlink == 1:
+            rel = str(p.relative_to(payload.parent))
+            safe_name(rel)
+            original = rel[:-5] if rel.endswith('.part') else rel
+            if original in unwanted:
+                if st.st_size > unwanted[original]:
+                    raise Hold('oversized unselected fragment')
+                moves.append((p, rel))
+            elif rel not in selected:
+                raise Hold('unexpected file outside selected payload')
+        else:
+            raise Hold('symlink, hardlink or special file')
+        if len(pending) + len(moves) > 10000:
+            raise Hold('too many filesystem entries')
+    for p, rel in moves:
+        dest = payload.parent / '.unselected' / rel
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        rename_noreplace(p, dest)
+
+
 def same_regular_file(a, b):
     try:
         x, y = Path(a).lstat(), Path(b).lstat()
@@ -180,7 +227,7 @@ def sandbox(cfg, mounts, command, timeout=120):
 
 def manifest(payload, torrent):
     """Check exact metadata match, sizes and ordinary unlinked files, no traversal."""
-    expected = {f['name']: f['length'] for f in torrent['files']}
+    expected = {f['name']: f['length'] for f in selected_files(torrent)}
     paths = [payload]
     result = []
     while paths:
@@ -201,6 +248,25 @@ def manifest(payload, torrent):
     if {f['name'] for f in result} != set(expected):
         raise Hold('missing files')
     return sorted(result, key=lambda x: x['name'])
+
+
+def valid_srt(path):
+    # libmagic can mistake all-caps SRT dialogue for a spelling-dictionary affix file.
+    if path.stat().st_size > 2 * 1024**2:
+        return False
+    try:
+        text = path.read_text(encoding='utf-8-sig').replace('\r\n', '\n').strip()
+    except UnicodeError:
+        return False
+    blocks = re.split(r'\n[ \t]*\n', text)
+    timing = re.compile(r'\d{2}:\d{2}:\d{2},\d{3} --> \d{2}:\d{2}:\d{2},\d{3}')
+    if not blocks or any(ord(c) < 32 and c not in '\n\t' for c in text):
+        return False
+    for block in blocks:
+        lines = block.splitlines()
+        if len(lines) < 3 or not lines[0].isdigit() or not timing.fullmatch(lines[1]):
+            return False
+    return True
 
 
 def inspect(cfg, payload, torrent):
@@ -234,6 +300,8 @@ def inspect(cfg, payload, torrent):
                 raise Hold('sidecar too large')
             r = sandbox(cfg, [(p, '/input')], ['/usr/bin/file', '--brief', '--mime-type', '/input'], 30)
             mime = r.stdout.strip()
+            if ext == '.srt' and mime == 'text/x-affix' and valid_srt(p):
+                mime = 'application/x-subrip'
             if r.returncode or (ext in IMAGE and mime not in {'image/jpeg', 'image/png'}) or (
                     ext in TEXT and mime not in {'text/plain', 'text/x-ssa', 'application/x-subrip', 'text/vtt', 'inode/x-empty'}):
                 raise Hold('sidecar signature mismatch')
@@ -249,6 +317,10 @@ def inspect(cfg, payload, torrent):
              '--max-filesize=2047M', '--max-scansize=2047M', '--alert-exceeds-max=yes',
              '--max-scantime=180000', '--infected'], 1800)
         match = re.search(r'^Scanned files:\s*(\d+)', r.stdout, re.M)
+        # Retain scanner diagnostics locally so an error is not mistaken for a detection.
+        (Path(cfg['state_dir']) / 'last-antivirus-result.json').write_text(json.dumps({
+            'payload': payload.name, 'returncode': r.returncode,
+            'stdout': r.stdout[-16000:], 'stderr': r.stderr[-16000:]}))
         if r.returncode or not match or int(match.group(1)) != len(eligible) or r.stderr.strip():
             raise Hold('antivirus detection, error or incomplete scan')
     after = manifest(payload, torrent)
@@ -325,6 +397,7 @@ class Guard:
                 if not staged.exists():
                     rename_noreplace(source, staged)
                 self.store.state(h, 'inspecting')
+            isolate_unselected(staged, t)
             result = self.inspector(self.cfg, staged, t)
             self.store.state(h, 'publishing', result['verdict'], result)
             self.publish(self.store.get(h))
@@ -383,7 +456,7 @@ class Guard:
 
     def tick(self):
         ts = self.rpc('torrent-get', {'fields': ['hashString', 'name', 'downloadDir', 'status', 'files',
-                'metadataPercentComplete', 'percentDone']})['torrents']
+                'metadataPercentComplete', 'percentDone', 'fileStats']})['torrents']
         can_scan = self.scan_window()
         for t in ts:
             self.run_one(t, self.scan_window())

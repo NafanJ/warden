@@ -67,3 +67,12 @@ def test_oversized_sidecar_holds(setup):
     cfg,p,t,calls=setup
     t['files'].append({'name':'Film/info.txt','length':core.LIMIT+1})
     with pytest.raises(core.Hold,match='oversized'):core.metadata(t)
+
+
+def test_srt_affix_false_positive_requires_actual_subtitle_blocks(tmp_path):
+    p = tmp_path / 'english.srt'
+    p.write_text('\ufeff1\n00:00:01,000 --> 00:00:02,000\nHELLO!\n\n2\n00:00:03,000 --> 00:00:04,000\nWORLD!\n')
+    assert core.valid_srt(p)
+    for text in ['SET UTF-8\nSFX A Y 1\n', '<script>bad</script>', '1\n00:00:01,000 --> 00:00:02,000\nhello\x00']:
+        p.write_text(text)
+        assert not core.valid_srt(p)

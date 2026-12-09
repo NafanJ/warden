@@ -143,3 +143,16 @@ large-video labeling, low-resource deferral and cleanup exclusion/DB failure.
 Live checks use generated media only: clean MP4+SRT, EICAR hold, denied library
 access, Transmission publication/reverification, and isolated Radarr import.
 No existing-library rescans or new requested-film grabs are part of verification.
+
+### Selected season/episode downloads (2026-11-29)
+
+The guard requests Transmission `fileStats` and checks the selected files against
+its exact manifest. Every selected video must be present at its declared size.
+Unselected files may be absent. Piece-boundary fragments belonging to known
+unselected files are moved to the job's private `.unselected` directory before
+inspection; they never enter the approved download directory. Unknown files,
+unsafe paths, links, unexpected sizes and missing selected files still hold the job.
+
+Some uppercase SRT subtitles are misidentified by libmagic as `text/x-affix`.
+Only `.srt` files that pass bounded UTF-8 numbered/timestamped SRT block validation
+receive the subtitle MIME fallback, and they still require the normal antivirus scan.
